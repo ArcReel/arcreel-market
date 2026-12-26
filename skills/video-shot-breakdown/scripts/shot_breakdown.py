@@ -26,11 +26,14 @@ HAS_PILLOW = importlib.util.find_spec("PIL") is not None
 
 AV_PKT_FLAG_DISCARD = 0x0004
 AV_NOPTS_VALUE = -(2**63)
-PNG_END = b"IEND\xaeB`\x82"
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+STREAM_BATCH_FRAMES = 32
 
 HEADER_RE = re.compile(r"^#(tb|media_type|codec_id|dimensions) (\d+): (\S+)$")
 DIM_STDERR_RE = re.compile(r"Stream #\d+:\d+.*Video:.*?,\s*(\d{2,5})x(\d{2,5})\b")
+ROTATION_STDERR_RE = re.compile(r"rotation of\s+(-?\d+(?:\.\d+)?)\s+degrees", re.IGNORECASE)
 FPS_STDERR_RE = re.compile(r"(\d+(?:\.\d+)?)\s*fps\b")
+INDEXED_SHEET_RE = re.compile(r"^sheet_\d+\.jpg$")
 SILENCE_START_RE = re.compile(r"silence_start:\s*(-?\d+(?:\.\d+)?)")
 SILENCE_END_RE = re.compile(r"silence_end:\s*(-?\d+(?:\.\d+)?)")
 LUFS_RE = re.compile(r"\bI:\s*(-?\d+(?:\.\d+)?)\s*LUFS\b")
@@ -62,6 +65,7 @@ class ProbeInfo:
     fps: float
     frame_times: list[float]
     has_audio: bool
+    audio_duration: float
 
 
 @dataclass(frozen=True)
@@ -78,20 +82,27 @@ class SubtitleCue:
     text: str
 
 
+def _resolve_executable(candidate: str) -> Optional[str]:
+    found = shutil.which(candidate)
+    if found:
+        return str(Path(found).resolve())
+    path = Path(candidate).expanduser()
+    if path.is_file() and os.access(path, os.X_OK):
+        return str(path.resolve())
+    return None
+
+
 def resolve_ffmpeg(explicit: Optional[str] = None) -> str:
-    candidates: list[str] = []
     if explicit:
-        candidates.append(explicit)
-    env_bin = os.environ.get("FFMPEG_BINARY")
-    if env_bin:
-        candidates.append(env_bin)
-    which_bin = shutil.which("ffmpeg")
-    if which_bin:
-        candidates.append(which_bin)
-    for candidate in candidates:
-        resolved = shutil.which(candidate) or (candidate if Path(candidate).is_file() else None)
+        resolved = _resolve_executable(explicit)
         if resolved:
-            return str(Path(resolved).resolve())
+            return resolved
+        raise BreakdownError(f"explicit --ffmpeg executable not found or not executable: {explicit}")
+    for candidate in (os.environ.get("FFMPEG_BINARY"), shutil.which("ffmpeg")):
+        if candidate:
+            resolved = _resolve_executable(candidate)
+            if resolved:
+                return resolved
     if importlib.util.find_spec("imageio_ffmpeg") is not None:
         import imageio_ffmpeg
 
@@ -146,6 +157,7 @@ def probe_video(ffmpeg: str, video_path: Path) -> ProbeInfo:
     codecs: dict[int, str] = {}
     dims: dict[int, tuple[int, int]] = {}
     video_packets: list[tuple[int, int]] = []
+    audio_packets: dict[int, list[tuple[int, int]]] = {}
 
     for raw_line in stdout_text.splitlines():
         line = raw_line.strip()
@@ -171,13 +183,15 @@ def probe_video(ffmpeg: str, video_path: Path) -> ProbeInfo:
         if len(fields) < 6:
             continue
         stream_idx = int(fields[0])
-        if kinds.get(stream_idx, "video" if stream_idx == 0 else "") != "video":
-            continue
         pts = int(fields[2])
         pkt_dur = max(int(fields[3]), 0)
         if pts == AV_NOPTS_VALUE or (_parse_packet_flags(fields) & AV_PKT_FLAG_DISCARD):
             continue
-        video_packets.append((pts, pkt_dur))
+        kind = kinds.get(stream_idx, "video" if stream_idx == 0 else "")
+        if kind == "video":
+            video_packets.append((pts, pkt_dur))
+        elif kind == "audio":
+            audio_packets.setdefault(stream_idx, []).append((pts, pkt_dur))
 
     video_idx = next((idx for idx, kind in sorted(kinds.items()) if kind == "video"), 0)
     tb = time_bases.get(video_idx)
@@ -201,13 +215,27 @@ def probe_video(ffmpeg: str, video_path: Path) -> ProbeInfo:
     if width <= 0 or height <= 0:
         raise BreakdownError(f"unable to determine video dimensions for {video_path.name}")
 
+    rot_match = ROTATION_STDERR_RE.search(stderr_text)
+    if rot_match and (round(abs(float(rot_match.group(1)))) % 180 == 90):
+        width, height = height, width
+
     fps = (len(frame_times) / duration) if duration > 0 else 24.0
     if len(frame_times) <= 1:
         fps_match = FPS_STDERR_RE.search(stderr_text)
         if fps_match:
             fps = float(fps_match.group(1))
 
-    has_audio = any(kind == "audio" for kind in kinds.values()) or ("Audio:" in stderr_text)
+    audio_duration = 0.0
+    for a_idx, pkts in audio_packets.items():
+        a_tb = time_bases.get(a_idx)
+        if a_tb is None or not pkts:
+            continue
+        a_start = max(0, min(pts for pts, _ in pkts))
+        a_end = max(pts + dur for pts, dur in pkts)
+        if a_end > a_start:
+            audio_duration = max(audio_duration, float((a_end - a_start) * a_tb))
+
+    has_audio = audio_duration > 0.0
     return ProbeInfo(
         path=video_path.expanduser().resolve(),
         width=width,
@@ -217,18 +245,23 @@ def probe_video(ffmpeg: str, video_path: Path) -> ProbeInfo:
         fps=round(fps, 3),
         frame_times=frame_times,
         has_audio=has_audio,
+        audio_duration=round(min(max(duration, 0.001), audio_duration), 3),
     )
 
 
-def _decode_raw_rgb(
+def _extract_features_streaming(
     ffmpeg: str,
     video_path: Path,
     thumb_w: int,
     thumb_h: int,
     ignore_bottom: float,
-) -> bytes:
+    use_numpy: bool,
+) -> tuple[list[float], list[float], list[float], list[float], list[float], list[bytes]]:
     keep_ratio = max(0.2, min(1.0, 1.0 - ignore_bottom))
     vf = f"crop=iw:trunc(ih*{keep_ratio:.4f}/2)*2:0:0,scale={thumb_w}:{thumb_h}:flags=bilinear,format=rgb24"
+    frame_bytes = thumb_w * thumb_h * 3
+    read_size = STREAM_BATCH_FRAMES * frame_bytes
+
     for sync_args in (["-fps_mode", "passthrough"], ["-vsync", "0"]):
         cmd = [
             ffmpeg,
@@ -249,51 +282,133 @@ def _decode_raw_rgb(
             "rgb24",
             "-",
         ]
-        proc = subprocess.run(cmd, capture_output=True, timeout=300, check=False)
-        if proc.returncode == 0 and proc.stdout:
-            return proc.stdout
+        content_scores: list[float] = []
+        changed_ratios: list[float] = []
+        motion_scores: list[float] = []
+        luma_means: list[float] = []
+        luma_stds: list[float] = []
+        mini_flat: list[bytes] = []
+
+        np_prev_tail: Any = None
+        std_prev_rgb: Optional[bytes] = None
+        std_prev_hsl: Optional[tuple[list[float], list[float], list[float]]] = None
+        carry = bytearray()
+
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            assert proc.stdout is not None
+            while True:
+                chunk = proc.stdout.read(read_size)
+                if not chunk:
+                    break
+                carry.extend(chunk)
+                usable_frames = len(carry) // frame_bytes
+                if usable_frames == 0:
+                    continue
+                usable_bytes = bytes(carry[: usable_frames * frame_bytes])
+                del carry[: usable_frames * frame_bytes]
+                if use_numpy:
+                    np_prev_tail = _consume_batch_numpy(
+                        usable_bytes,
+                        thumb_w,
+                        thumb_h,
+                        np_prev_tail,
+                        content_scores,
+                        changed_ratios,
+                        motion_scores,
+                        luma_means,
+                        luma_stds,
+                        mini_flat,
+                    )
+                else:
+                    std_prev_rgb, std_prev_hsl = _consume_batch_stdlib(
+                        usable_bytes,
+                        thumb_w,
+                        thumb_h,
+                        std_prev_rgb,
+                        std_prev_hsl,
+                        content_scores,
+                        changed_ratios,
+                        motion_scores,
+                        luma_means,
+                        luma_stds,
+                        mini_flat,
+                    )
+            rc = proc.wait(timeout=60)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
+
+        if rc == 0 and content_scores:
+            return content_scores, changed_ratios, motion_scores, luma_means, luma_stds, mini_flat
     raise BreakdownError(f"failed to decode RGB thumbnails for {video_path.name}")
 
 
-def _extract_features_numpy(
+def _consume_batch_numpy(
     raw: bytes,
     thumb_w: int,
     thumb_h: int,
-) -> tuple[list[float], list[float], list[float], list[float], list[float], list[list[float]]]:
+    prev_tail: Any,
+    content_scores: list[float],
+    changed_ratios: list[float],
+    motion_scores: list[float],
+    luma_means: list[float],
+    luma_stds: list[float],
+    mini_flat: list[bytes],
+) -> Any:
     import numpy as np
 
     frame_bytes = thumb_w * thumb_h * 3
     count = len(raw) // frame_bytes
     arr = np.frombuffer(raw[: count * frame_bytes], dtype=np.uint8).reshape(count, thumb_h, thumb_w, 3)
-    rgb = arr.astype(np.float32)
+    rgb_batch = arr.astype(np.float32)
 
-    r = rgb[:, :, :, 0]
-    g = rgb[:, :, :, 1]
-    b = rgb[:, :, :, 2]
-    luma = 0.299 * r + 0.587 * g + 0.114 * b
-    luma_mean = luma.mean(axis=(1, 2)).tolist()
-    luma_std = luma.std(axis=(1, 2)).tolist()
+    luma_batch = 0.299 * rgb_batch[:, :, :, 0] + 0.587 * rgb_batch[:, :, :, 1] + 0.114 * rgb_batch[:, :, :, 2]
+    luma_means.extend(float(x) for x in luma_batch.mean(axis=(1, 2)))
+    luma_stds.extend(float(x) for x in luma_batch.std(axis=(1, 2)))
 
-    vmax = rgb.max(axis=3)
-    vmin = rgb.min(axis=3)
-    delta = vmax - vmin
-    sat = np.where(vmax > 1e-3, (delta / np.maximum(vmax, 1e-3)) * 255.0, 0.0)
+    bh = thumb_h // 9
+    bw = thumb_w // 24
+    mini_arr = np.rint(rgb_batch[:, : bh * 9, : bw * 24, :].reshape(count, 9, bh, 24, bw, 3).mean(axis=(2, 4))).astype(
+        np.uint8
+    )
+    raw_minis = mini_arr.reshape(count, 9 * 24 * 3).tobytes()
+    stride = 9 * 24 * 3
+    mini_flat.extend(raw_minis[pos * stride : (pos + 1) * stride] for pos in range(count))
 
-    hue = np.zeros_like(vmax)
-    mask = delta > 1e-3
-    rmask = mask & (vmax == r)
-    gmask = mask & (vmax == g) & ~rmask
-    bmask = mask & ~rmask & ~gmask
-    hue[rmask] = ((g[rmask] - b[rmask]) / delta[rmask]) % 6.0
-    hue[gmask] = ((b[gmask] - r[gmask]) / delta[gmask]) + 2.0
-    hue[bmask] = ((r[bmask] - g[bmask]) / delta[bmask]) + 4.0
-    hue = hue * 30.0
+    if prev_tail is None:
+        rgb = rgb_batch
+        content_scores.append(0.0)
+        changed_ratios.append(0.0)
+        motion_scores.append(0.0)
+    else:
+        rgb = np.concatenate([prev_tail, rgb_batch], axis=0)
 
-    content_scores = [0.0]
-    changed_ratios = [0.0]
-    motion_scores = [0.0]
+    if rgb.shape[0] > 1:
+        r = rgb[:, :, :, 0]
+        g = rgb[:, :, :, 1]
+        b = rgb[:, :, :, 2]
+        luma = 0.299 * r + 0.587 * g + 0.114 * b
+        vmax = rgb.max(axis=3)
+        vmin = rgb.min(axis=3)
+        delta = vmax - vmin
+        sat = np.where(vmax > 1e-3, (delta / np.maximum(vmax, 1e-3)) * 255.0, 0.0)
 
-    if count > 1:
+        hue = np.zeros_like(vmax)
+        mask = delta > 1e-3
+        rmask = mask & (vmax == r)
+        gmask = mask & (vmax == g) & ~rmask
+        bmask = mask & ~rmask & ~gmask
+        hue[rmask] = ((g[rmask] - b[rmask]) / delta[rmask]) % 6.0
+        hue[gmask] = ((b[gmask] - r[gmask]) / delta[gmask]) + 2.0
+        hue[bmask] = ((r[bmask] - g[bmask]) / delta[bmask]) + 4.0
+        hue = hue * 30.0
+
         dh_raw = np.abs(hue[1:] - hue[:-1])
         dh = np.minimum(dh_raw, 180.0 - dh_raw) * (255.0 / 90.0)
         sat_weight = (sat[1:] + sat[:-1]) / 510.0
@@ -308,11 +423,7 @@ def _extract_features_numpy(
         changed_ratios.extend(float(x) for x in changed)
         motion_scores.extend(float(x) for x in m_val)
 
-    bh = thumb_h // 9
-    bw = thumb_w // 24
-    mini_arr = rgb[:, : bh * 9, : bw * 24, :].reshape(count, 9, bh, 24, bw, 3).mean(axis=(2, 4))
-    mini_flat = mini_arr.reshape(count, 9 * 24 * 3).tolist()
-    return content_scores, changed_ratios, motion_scores, luma_mean, luma_std, mini_flat
+    return rgb_batch[-1:].copy()
 
 
 def _rgb_to_hsl_pixel(r: int, g: int, b: int) -> tuple[float, float, float]:
@@ -332,11 +443,19 @@ def _rgb_to_hsl_pixel(r: int, g: int, b: int) -> tuple[float, float, float]:
     return h6 * 30.0, sat, luma
 
 
-def _extract_features_stdlib(
+def _consume_batch_stdlib(
     raw: bytes,
     thumb_w: int,
     thumb_h: int,
-) -> tuple[list[float], list[float], list[float], list[float], list[float], list[list[float]]]:
+    prev_rgb: Optional[bytes],
+    prev_hsl: Optional[tuple[list[float], list[float], list[float]]],
+    content_scores: list[float],
+    changed_ratios: list[float],
+    motion_scores: list[float],
+    luma_means: list[float],
+    luma_stds: list[float],
+    mini_flat: list[bytes],
+) -> tuple[Optional[bytes], Optional[tuple[list[float], list[float], list[float]]]]:
     pixels = thumb_w * thumb_h
     frame_bytes = pixels * 3
     count = len(raw) // frame_bytes
@@ -344,16 +463,6 @@ def _extract_features_stdlib(
     bh = thumb_h // 9
     bw = thumb_w // 24
     block_area = float(bh * bw)
-
-    content_scores: list[float] = []
-    changed_ratios: list[float] = []
-    motion_scores: list[float] = []
-    luma_means: list[float] = []
-    luma_stds: list[float] = []
-    mini_flat: list[list[float]] = []
-
-    prev_rgb: Optional[bytes] = None
-    prev_hsl: Optional[tuple[list[float], list[float], list[float]]] = None
 
     for idx in range(count):
         chunk = raw[idx * frame_bytes : (idx + 1) * frame_bytes]
@@ -408,9 +517,7 @@ def _extract_features_stdlib(
                         mini[m_idx + 2] += b
 
         inv_area = 1.0 / block_area
-        for m_i in range(len(mini)):
-            mini[m_i] *= inv_area
-        mini_flat.append(mini)
+        mini_flat.append(bytes(min(255, max(0, round(val * inv_area))) for val in mini))
 
         mean_l = luma_sum / pixels
         var_l = max(0.0, (luma_sq_sum / pixels) - (mean_l * mean_l))
@@ -450,16 +557,16 @@ def _extract_features_stdlib(
         prev_rgb = chunk
         prev_hsl = (hsl_h, hsl_s, hsl_l)
 
-    return content_scores, changed_ratios, motion_scores, luma_means, luma_stds, mini_flat
+    return prev_rgb, prev_hsl
 
 
-def _mini_content_distance(vec_a: list[float], vec_b: list[float]) -> float:
+def _mini_content_distance(vec_a: bytes, vec_b: bytes) -> float:
     pixels = len(vec_a) // 3
     acc = 0.0
     for i in range(pixels):
         off = i * 3
-        h1, s1, l1 = _rgb_to_hsl_pixel(int(vec_a[off]), int(vec_a[off + 1]), int(vec_a[off + 2]))
-        h2, s2, l2 = _rgb_to_hsl_pixel(int(vec_b[off]), int(vec_b[off + 1]), int(vec_b[off + 2]))
+        h1, s1, l1 = _rgb_to_hsl_pixel(vec_a[off], vec_a[off + 1], vec_a[off + 2])
+        h2, s2, l2 = _rgb_to_hsl_pixel(vec_b[off], vec_b[off + 1], vec_b[off + 2])
         dh_raw = abs(h2 - h1)
         dh = (dh_raw if dh_raw <= 90.0 else 180.0 - dh_raw) * (255.0 / 90.0)
         acc += (dh * ((s1 + s2) / 510.0) + abs(s2 - s1) + abs(l2 - l1)) / 3.0
@@ -468,7 +575,7 @@ def _mini_content_distance(vec_a: list[float], vec_b: list[float]) -> float:
 
 def _reject_flash_returns(
     content_scores: list[float],
-    mini_flat: list[list[float]],
+    mini_flat: list[bytes],
     fps: float,
 ) -> list[bool]:
     count = len(content_scores)
@@ -496,7 +603,7 @@ def _reject_flash_returns(
 def _detect_fades(
     luma_means: list[float],
     luma_stds: list[float],
-    mini_flat: list[list[float]],
+    mini_flat: list[bytes],
     fps: float,
 ) -> tuple[list[Boundary], list[bool]]:
     count = len(luma_means)
@@ -563,7 +670,7 @@ def _detect_hard_cuts(
 
 def _detect_linear_dissolves(
     content_scores: list[float],
-    mini_flat: list[list[float]],
+    mini_flat: list[bytes],
     occupied_mask: list[bool],
     fps: float,
 ) -> list[Boundary]:
@@ -696,9 +803,9 @@ def detect_shots(
     thumb_w, thumb_h = 96, 54
     backend_label = f"numpy-hsv-{thumb_w}x{thumb_h}" if use_numpy else f"stdlib-hsv-{thumb_w}x{thumb_h}"
 
-    raw = _decode_raw_rgb(ffmpeg, probe.path, thumb_w, thumb_h, ignore_bottom)
-    extractor = _extract_features_numpy if use_numpy else _extract_features_stdlib
-    content_scores, changed_ratios, motion_scores, luma_means, luma_stds, mini_flat = extractor(raw, thumb_w, thumb_h)
+    content_scores, changed_ratios, motion_scores, luma_means, luma_stds, mini_flat = _extract_features_streaming(
+        ffmpeg, probe.path, thumb_w, thumb_h, ignore_bottom, use_numpy
+    )
 
     decoded_count = len(content_scores)
     if decoded_count == 0:
@@ -729,8 +836,9 @@ def detect_shots(
 
 
 def analyze_audio(ffmpeg: str, probe: ProbeInfo) -> tuple[list[tuple[float, float]], Optional[float]]:
-    if not probe.has_audio:
+    if not probe.has_audio or probe.audio_duration <= 0.0:
         return [], None
+    audio_limit = min(probe.duration, probe.audio_duration)
     cmd = [
         ffmpeg,
         "-hide_banner",
@@ -747,6 +855,8 @@ def analyze_audio(ffmpeg: str, probe: ProbeInfo) -> tuple[list[tuple[float, floa
         "-",
     ]
     proc = subprocess.run(cmd, capture_output=True, timeout=120, check=False)
+    if proc.returncode != 0:
+        return [], None
     stderr_text = proc.stderr.decode("utf-8", errors="replace")
 
     silences: list[tuple[float, float]] = []
@@ -754,17 +864,17 @@ def analyze_audio(ffmpeg: str, probe: ProbeInfo) -> tuple[list[tuple[float, floa
     for line in stderr_text.splitlines():
         s_match = SILENCE_START_RE.search(line)
         if s_match:
-            cur_start = max(0.0, float(s_match.group(1)))
+            cur_start = min(audio_limit, max(0.0, float(s_match.group(1))))
             continue
         e_match = SILENCE_END_RE.search(line)
         if e_match:
-            end_val = min(probe.duration, max(0.0, float(e_match.group(1))))
+            end_val = min(audio_limit, max(0.0, float(e_match.group(1))))
             start_val = 0.0 if cur_start is None else min(cur_start, end_val)
             if end_val > start_val:
                 silences.append((start_val, end_val))
             cur_start = None
-    if cur_start is not None and probe.duration > cur_start:
-        silences.append((cur_start, probe.duration))
+    if cur_start is not None and audio_limit > cur_start:
+        silences.append((cur_start, audio_limit))
 
     silences.sort()
     active: list[tuple[float, float]] = []
@@ -773,8 +883,8 @@ def analyze_audio(ffmpeg: str, probe: ProbeInfo) -> tuple[list[tuple[float, floa
         if s_start > cursor + 0.02:
             active.append((round(cursor, 3), round(s_start, 3)))
         cursor = max(cursor, s_end)
-    if probe.duration > cursor + 0.02:
-        active.append((round(cursor, 3), round(probe.duration, 3)))
+    if audio_limit > cursor + 0.02:
+        active.append((round(cursor, 3), round(audio_limit, 3)))
 
     lufs_matches = LUFS_RE.findall(stderr_text)
     integrated_lufs = round(float(lufs_matches[-1]), 2) if lufs_matches else None
@@ -935,6 +1045,42 @@ def build_shots_payload(
     }
 
 
+def _split_png_stream(data: bytes) -> list[bytes]:
+    chunks: list[bytes] = []
+    idx = 0
+    limit = len(data)
+    while idx < limit:
+        sig_pos = data.find(PNG_SIGNATURE, idx)
+        if sig_pos == -1:
+            break
+        cursor = sig_pos + 8
+        found_end = False
+        while cursor + 8 <= limit:
+            length = int.from_bytes(data[cursor : cursor + 4], "big")
+            chunk_type = data[cursor + 4 : cursor + 8]
+            next_cursor = cursor + 8 + length + 4
+            if next_cursor > limit:
+                break
+            cursor = next_cursor
+            if chunk_type == b"IEND":
+                chunks.append(data[sig_pos:cursor])
+                found_end = True
+                break
+        if not found_end:
+            break
+        idx = cursor
+    return chunks
+
+
+def _png_dimensions(png_bytes: bytes) -> Optional[tuple[int, int]]:
+    if len(png_bytes) >= 24 and png_bytes.startswith(PNG_SIGNATURE) and png_bytes[12:16] == b"IHDR":
+        w_val = int.from_bytes(png_bytes[16:20], "big")
+        h_val = int.from_bytes(png_bytes[20:24], "big")
+        if w_val > 0 and h_val > 0:
+            return w_val, h_val
+    return None
+
+
 def _extract_png_frames_by_index(
     ffmpeg: str,
     video_path: Path,
@@ -976,7 +1122,7 @@ def _extract_png_frames_by_index(
                 break
         if proc is None:
             raise BreakdownError(f"failed extracting contact-sheet frames from {video_path.name}")
-        chunks = [chunk + PNG_END for chunk in proc.stdout.split(PNG_END) if chunk]
+        chunks = _split_png_stream(proc.stdout)
         if len(chunks) != len(batch):
             raise BreakdownError(f"expected {len(batch)} extracted frames, got {len(chunks)}")
         for pos in range(len(batch)):
@@ -1007,8 +1153,12 @@ def _render_sheets_pillow(
     header_h = 36
     label_h = 40
     per_sheet = cols * rows
-    header_font = ImageFont.load_default(size=20)
-    label_font = ImageFont.load_default(size=15)
+    try:
+        header_font = ImageFont.load_default(size=20)
+        label_font = ImageFont.load_default(size=15)
+    except TypeError:
+        header_font = ImageFont.load_default()
+        label_font = ImageFont.load_default()
 
     sheets_meta: list[dict[str, Any]] = []
     total_sheets = math.ceil(len(tiles) / per_sheet)
@@ -1163,11 +1313,11 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         "fps": probe.fps,
         "frame_count": len(frame_times),
         "has_audio": probe.has_audio,
+        "audio_duration": probe.audio_duration,
         "integrated_lufs": integrated_lufs,
     }
     detector_meta = {
         "backend": backend_label,
-        "ffmpeg": ffmpeg,
         "ignore_bottom": args.ignore_bottom,
         "min_shot": args.min_shot,
         "adaptive_threshold": args.adaptive_threshold,
@@ -1215,12 +1365,11 @@ def cmd_sheets(args: argparse.Namespace) -> int:
     shots_path = Path(args.shots_json).expanduser().resolve(strict=True)
     payload = json.loads(shots_path.read_text(encoding="utf-8"))
     video_path = Path(args.video or payload["video"]["path"]).expanduser().resolve(strict=True)
-    ffmpeg = resolve_ffmpeg(args.ffmpeg or payload.get("detector", {}).get("ffmpeg"))
+    ffmpeg = resolve_ffmpeg(args.ffmpeg)
 
-    track_path = shots_path.parent / "track.json"
-    frame_times: list[float] = []
-    if track_path.is_file():
-        frame_times = json.loads(track_path.read_text(encoding="utf-8")).get("frame_times", [])
+    use_pillow = (args.renderer == "pillow") or (args.renderer == "auto" and HAS_PILLOW)
+    if args.renderer == "pillow" and not HAS_PILLOW:
+        raise BreakdownError("Pillow requested via --renderer pillow, but PIL is not installed")
 
     grid_match = re.fullmatch(r"(\d+)x(\d+)", args.grid.strip().lower())
     if grid_match is None:
@@ -1230,6 +1379,11 @@ def cmd_sheets(args: argparse.Namespace) -> int:
         raise BreakdownError("--grid columns and rows must be >= 1")
     if args.mode == "ab" and cols % 2 != 0:
         cols += 1
+
+    track_path = shots_path.parent / "track.json"
+    frame_times: list[float] = []
+    if track_path.is_file():
+        frame_times = json.loads(track_path.read_text(encoding="utf-8")).get("frame_times", [])
 
     tiles: list[dict[str, Any]] = []
     for shot in payload["shots"]:
@@ -1267,15 +1421,24 @@ def cmd_sheets(args: argparse.Namespace) -> int:
     png_map = _extract_png_frames_by_index(ffmpeg, video_path, unique_indices)
 
     sheets_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else (shots_path.parent / "sheets")
-    if sheets_dir.is_dir():
-        for stale in sheets_dir.glob("sheet_*.jpg"):
-            stale.unlink()
     sheets_dir.mkdir(parents=True, exist_ok=True)
+    index_file = sheets_dir / "index.json"
+    prev_indexed_files: set[str] = set()
+    if index_file.is_file():
+        try:
+            old_index = json.loads(index_file.read_text(encoding="utf-8"))
+            for item in old_index.get("sheets", []):
+                fname = str(item.get("file", ""))
+                if INDEXED_SHEET_RE.fullmatch(fname):
+                    prev_indexed_files.add(fname)
+        except (OSError, ValueError, TypeError):
+            prev_indexed_files = set()
 
-    aspect = float(payload["video"]["width"]) / max(1.0, float(payload["video"]["height"]))
-    use_pillow = (args.renderer == "pillow") or (args.renderer == "auto" and HAS_PILLOW)
-    if args.renderer == "pillow" and not HAS_PILLOW:
-        raise BreakdownError("Pillow requested via --renderer pillow, but PIL is not installed")
+    first_dims = _png_dimensions(png_map[unique_indices[0]]) if unique_indices else None
+    if first_dims is not None:
+        aspect = float(first_dims[0]) / max(1.0, float(first_dims[1]))
+    else:
+        aspect = float(payload["video"]["width"]) / max(1.0, float(payload["video"]["height"]))
 
     renderer_used = "pillow" if use_pillow else "ffmpeg-tile"
     if use_pillow:
@@ -1285,6 +1448,12 @@ def cmd_sheets(args: argparse.Namespace) -> int:
     else:
         sheets_meta = _render_sheets_ffmpeg(ffmpeg, tiles, png_map, sheets_dir, cols, rows, args.tile_width, aspect)
 
+    current_files = {item["file"] for item in sheets_meta}
+    for stale_name in prev_indexed_files - current_files:
+        stale_path = sheets_dir / stale_name
+        if stale_path.is_file():
+            stale_path.unlink()
+
     index_payload = {
         "mode": args.mode,
         "renderer": renderer_used,
@@ -1292,7 +1461,6 @@ def cmd_sheets(args: argparse.Namespace) -> int:
         "sheet_count": len(sheets_meta),
         "sheets": sheets_meta,
     }
-    index_file = sheets_dir / "index.json"
     index_file.write_text(json.dumps(index_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({"index_json": str(index_file), **index_payload}, ensure_ascii=False, indent=2))
     return 0
@@ -1307,6 +1475,9 @@ def cmd_recut(args: argparse.Namespace) -> int:
     track = json.loads(track_path.read_text(encoding="utf-8"))
 
     frame_times = [float(t) for t in track["frame_times"]]
+    if len(frame_times) < 2:
+        raise BreakdownError("cannot recut a video with fewer than 2 frames")
+    duration = float(payload["video"]["duration"])
     frame_motion = [float(m) for m in track["frame_motion"]]
     active_spans = [(float(s[0]), float(s[1])) for s in track.get("active_spans", [])]
     cues = [SubtitleCue(start=float(c["start"]), end=float(c["end"]), text=c["text"]) for c in track.get("cues", [])]
@@ -1337,6 +1508,8 @@ def cmd_recut(args: argparse.Namespace) -> int:
             )
 
     for split_t in args.split or []:
+        if split_t <= 0.0 or split_t >= duration:
+            raise BreakdownError(f"--split {split_t} must lie strictly inside (0, {duration:.3f})")
         nearest_idx = min(range(1, len(frame_times)), key=lambda idx: abs(frame_times[idx] - split_t))
         if any(abs(nearest_idx - idx) < 2 for idx in existing):
             continue
@@ -1423,13 +1596,17 @@ def cmd_validate(args: argparse.Namespace) -> int:
     prev_end_frame = 0
     prev_end_time = 0.0
     for idx, shot in enumerate(shots, start=1):
-        sid = shot.get("id", f"S{idx:02d}")
-        sf = int(shot.get("start_frame", -1))
-        ef = int(shot.get("end_frame", -1))
-        st = float(shot.get("start", -1.0))
-        et = float(shot.get("end", -1.0))
-        dur = float(shot.get("duration", -1.0))
-        motion = float(shot.get("motion_median", 0.0))
+        sid = str(shot.get("id", f"S{idx:02d}"))
+        try:
+            sf = int(shot.get("start_frame", -1))
+            ef = int(shot.get("end_frame", -1))
+            st = float(shot.get("start", -1.0))
+            et = float(shot.get("end", -1.0))
+            dur = float(shot.get("duration", -1.0))
+            motion = float(shot.get("motion_median", 0.0))
+        except (ValueError, TypeError) as exc:
+            errors.append(f"{sid}: invalid numeric field in shot record ({exc})")
+            continue
 
         if idx == 1 and sf != 0:
             errors.append(f"{sid}: start_frame must be 0, got {sf}")
@@ -1437,6 +1614,12 @@ def cmd_validate(args: argparse.Namespace) -> int:
             errors.append(f"{sid}: start_frame {sf} does not match previous end_frame {prev_end_frame}")
         if ef <= sf:
             errors.append(f"{sid}: end_frame {ef} must exceed start_frame {sf}")
+        if st < 0.0:
+            errors.append(f"{sid}: start time {st} must be >= 0")
+        if et <= st:
+            errors.append(f"{sid}: end time {et} must exceed start time {st}")
+        if dur <= 0.0:
+            errors.append(f"{sid}: duration {dur} must be > 0")
         if abs(st - prev_end_time) > 0.02 and idx > 1:
             errors.append(f"{sid}: start time {st} discontinuous with previous end {prev_end_time}")
         if abs((et - st) - dur) > 0.02:
