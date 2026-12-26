@@ -65,7 +65,8 @@ class ProbeInfo:
     fps: float
     frame_times: list[float]
     has_audio: bool
-    audio_duration: float
+    audio_start: float
+    audio_end: float
 
 
 @dataclass(frozen=True)
@@ -225,7 +226,8 @@ def probe_video(ffmpeg: str, video_path: Path) -> ProbeInfo:
         if fps_match:
             fps = float(fps_match.group(1))
 
-    audio_duration = 0.0
+    audio_starts: list[float] = []
+    audio_ends: list[float] = []
     for a_idx, pkts in audio_packets.items():
         a_tb = time_bases.get(a_idx)
         if a_tb is None or not pkts:
@@ -233,19 +235,28 @@ def probe_video(ffmpeg: str, video_path: Path) -> ProbeInfo:
         a_start = max(0, min(pts for pts, _ in pkts))
         a_end = max(pts + dur for pts, dur in pkts)
         if a_end > a_start:
-            audio_duration = max(audio_duration, float((a_end - a_start) * a_tb))
+            audio_starts.append(float(a_start * a_tb))
+            audio_ends.append(float(a_end * a_tb))
 
-    has_audio = audio_duration > 0.0
+    dur_clamped = max(duration, 0.001)
+    has_audio = bool(audio_ends)
+    a_start_sec = round(min(dur_clamped, min(audio_starts)), 3) if audio_starts else 0.0
+    a_end_sec = round(min(dur_clamped, max(audio_ends)), 3) if audio_ends else 0.0
+    if a_end_sec <= a_start_sec:
+        has_audio = False
+        a_start_sec, a_end_sec = 0.0, 0.0
+
     return ProbeInfo(
         path=video_path.expanduser().resolve(),
         width=width,
         height=height,
         codec=codecs.get(video_idx, "unknown"),
-        duration=round(max(duration, 0.001), 3),
+        duration=round(dur_clamped, 3),
         fps=round(fps, 3),
         frame_times=frame_times,
         has_audio=has_audio,
-        audio_duration=round(min(max(duration, 0.001), audio_duration), 3),
+        audio_start=a_start_sec,
+        audio_end=a_end_sec,
     )
 
 
@@ -836,9 +847,12 @@ def detect_shots(
 
 
 def analyze_audio(ffmpeg: str, probe: ProbeInfo) -> tuple[list[tuple[float, float]], Optional[float]]:
-    if not probe.has_audio or probe.audio_duration <= 0.0:
+    if not probe.has_audio or probe.audio_end <= probe.audio_start:
         return [], None
-    audio_limit = min(probe.duration, probe.audio_duration)
+    audio_floor = max(0.0, probe.audio_start)
+    audio_limit = min(probe.duration, probe.audio_end)
+    if audio_limit <= audio_floor:
+        return [], None
     cmd = [
         ffmpeg,
         "-hide_banner",
@@ -864,12 +878,12 @@ def analyze_audio(ffmpeg: str, probe: ProbeInfo) -> tuple[list[tuple[float, floa
     for line in stderr_text.splitlines():
         s_match = SILENCE_START_RE.search(line)
         if s_match:
-            cur_start = min(audio_limit, max(0.0, float(s_match.group(1))))
+            cur_start = min(audio_limit, max(audio_floor, float(s_match.group(1))))
             continue
         e_match = SILENCE_END_RE.search(line)
         if e_match:
-            end_val = min(audio_limit, max(0.0, float(e_match.group(1))))
-            start_val = 0.0 if cur_start is None else min(cur_start, end_val)
+            end_val = min(audio_limit, max(audio_floor, float(e_match.group(1))))
+            start_val = audio_floor if cur_start is None else min(cur_start, end_val)
             if end_val > start_val:
                 silences.append((start_val, end_val))
             cur_start = None
@@ -878,7 +892,7 @@ def analyze_audio(ffmpeg: str, probe: ProbeInfo) -> tuple[list[tuple[float, floa
 
     silences.sort()
     active: list[tuple[float, float]] = []
-    cursor = 0.0
+    cursor = audio_floor
     for s_start, s_end in silences:
         if s_start > cursor + 0.02:
             active.append((round(cursor, 3), round(s_start, 3)))
@@ -1313,7 +1327,8 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         "fps": probe.fps,
         "frame_count": len(frame_times),
         "has_audio": probe.has_audio,
-        "audio_duration": probe.audio_duration,
+        "audio_start": probe.audio_start,
+        "audio_end": probe.audio_end,
         "integrated_lufs": integrated_lufs,
     }
     detector_meta = {
@@ -1493,8 +1508,12 @@ def cmd_recut(args: argparse.Namespace) -> int:
             f_idx = int(shot["start_frame"])
             existing[f_idx] = Boundary(frame_idx=f_idx, transition=str(shot["transition_in"]), score=100.0)
 
+    if not math.isfinite(args.tolerance) or args.tolerance < 0.0:
+        raise BreakdownError(f"--tolerance must be a non-negative finite number, got {args.tolerance}")
     manual_edits = payload.get("manual_edits") or {"splits": [], "merges": []}
     for merge_t in args.merge or []:
+        if not math.isfinite(merge_t):
+            raise BreakdownError(f"--merge timestamp must be finite, got {merge_t}")
         if not existing:
             continue
         closest_idx = min(existing, key=lambda idx: abs(frame_times[idx] - merge_t))
@@ -1508,8 +1527,8 @@ def cmd_recut(args: argparse.Namespace) -> int:
             )
 
     for split_t in args.split or []:
-        if split_t <= 0.0 or split_t >= duration:
-            raise BreakdownError(f"--split {split_t} must lie strictly inside (0, {duration:.3f})")
+        if not math.isfinite(split_t) or split_t <= 0.0 or split_t >= duration:
+            raise BreakdownError(f"--split {split_t} must be finite and lie strictly inside (0, {duration:.3f})")
         nearest_idx = min(range(1, len(frame_times)), key=lambda idx: abs(frame_times[idx] - split_t))
         if any(abs(nearest_idx - idx) < 2 for idx in existing):
             continue
@@ -1551,34 +1570,58 @@ def cmd_frame(args: argparse.Namespace) -> int:
 
     extracted: list[dict[str, Any]] = []
     for ts in timestamps:
-        safe_ts = max(0.0, ts)
-        out_file = out_dir / f"frame_{safe_ts:08.3f}s.jpg"
-        cmd = [
-            ffmpeg,
-            "-hide_banner",
-            "-nostdin",
-            "-nostats",
-            "-v",
-            "error",
-            "-y",
-            "-ss",
-            f"{safe_ts:.3f}",
-            *local_file_input(video_path),
-            "-map",
-            "0:v:0",
-            "-frames:v",
-            "1",
-            "-q:v",
-            "2",
-            str(out_file),
-        ]
-        proc = subprocess.run(cmd, capture_output=True, timeout=60, check=False)
-        if proc.returncode != 0 or not out_file.is_file():
-            raise BreakdownError(f"failed extracting frame at {safe_ts:.3f}s")
-        extracted.append({"time": round(safe_ts, 3), "path": str(out_file)})
+        if not math.isfinite(ts) or ts < 0.0:
+            raise BreakdownError(f"--at timestamp must be finite and >= 0, got {ts}")
+        out_file = out_dir / f"frame_{ts:08.3f}s.jpg"
+        fd, tmp_name = tempfile.mkstemp(prefix=".tmp_frame_", suffix=".jpg", dir=str(out_dir))
+        os.close(fd)
+        tmp_file = Path(tmp_name)
+        try:
+            cmd = [
+                ffmpeg,
+                "-hide_banner",
+                "-nostdin",
+                "-nostats",
+                "-v",
+                "error",
+                "-y",
+                "-ss",
+                f"{ts:.3f}",
+                *local_file_input(video_path),
+                "-map",
+                "0:v:0",
+                "-frames:v",
+                "1",
+                "-q:v",
+                "2",
+                str(tmp_file),
+            ]
+            proc = subprocess.run(cmd, capture_output=True, timeout=60, check=False)
+            if proc.returncode != 0 or not tmp_file.is_file() or tmp_file.stat().st_size == 0:
+                raise BreakdownError(f"failed extracting frame at {ts:.3f}s (out of range or decode error)")
+            os.replace(tmp_file, out_file)
+        finally:
+            if tmp_file.is_file():
+                tmp_file.unlink()
+        extracted.append({"time": round(ts, 3), "path": str(out_file)})
 
     print(json.dumps({"frames": extracted}, ensure_ascii=False, indent=2))
     return 0
+
+
+def _strict_int(raw: Any, name: str) -> int:
+    if isinstance(raw, bool) or raw is None:
+        raise ValueError(f"{name} must be an integer")
+    return int(raw)
+
+
+def _strict_float(raw: Any, name: str) -> float:
+    if isinstance(raw, bool) or raw is None:
+        raise ValueError(f"{name} must be a finite number")
+    val = float(raw)
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be finite, got {raw!r}")
+    return val
 
 
 def cmd_validate(args: argparse.Namespace) -> int:
@@ -1590,20 +1633,34 @@ def cmd_validate(args: argparse.Namespace) -> int:
 
     errors: list[str] = []
     warnings: list[str] = []
-    total_frames = int(payload.get("video", {}).get("frame_count", 0))
-    total_duration = float(payload.get("video", {}).get("duration", 0.0))
+    video_info = payload.get("video")
+    if not isinstance(video_info, dict):
+        errors.append("video: missing video metadata object")
+        total_frames = 0
+        total_duration = 0.0
+    else:
+        try:
+            total_frames = _strict_int(video_info.get("frame_count", 0), "video.frame_count")
+            total_duration = _strict_float(video_info.get("duration", 0.0), "video.duration")
+        except (ValueError, TypeError) as exc:
+            errors.append(f"video: invalid metadata ({exc})")
+            total_frames = 0
+            total_duration = 0.0
 
     prev_end_frame = 0
     prev_end_time = 0.0
     for idx, shot in enumerate(shots, start=1):
+        if not isinstance(shot, dict):
+            errors.append(f"S{idx:02d}: shot entry must be an object")
+            continue
         sid = str(shot.get("id", f"S{idx:02d}"))
         try:
-            sf = int(shot.get("start_frame", -1))
-            ef = int(shot.get("end_frame", -1))
-            st = float(shot.get("start", -1.0))
-            et = float(shot.get("end", -1.0))
-            dur = float(shot.get("duration", -1.0))
-            motion = float(shot.get("motion_median", 0.0))
+            sf = _strict_int(shot.get("start_frame"), "start_frame")
+            ef = _strict_int(shot.get("end_frame"), "end_frame")
+            st = _strict_float(shot.get("start"), "start")
+            et = _strict_float(shot.get("end"), "end")
+            dur = _strict_float(shot.get("duration"), "duration")
+            motion = _strict_float(shot.get("motion_median", 0.0), "motion_median")
         except (ValueError, TypeError) as exc:
             errors.append(f"{sid}: invalid numeric field in shot record ({exc})")
             continue
@@ -1650,9 +1707,15 @@ def cmd_validate(args: argparse.Namespace) -> int:
 
         if camera in {"track", "orbit"} and motion < 1.2:
             errors.append(f"{sid}: camera={camera!r} contradicts low motion_median={motion:.2f} (< 1.20)")
+        elif camera in {"track", "orbit"} and motion < 1.5:
+            warnings.append(
+                f"{sid}: camera={camera!r} has borderline motion_median={motion:.2f} (< 1.50); verify parallax"
+            )
         elif camera == "whip-pan" and motion < 4.0:
             errors.append(f"{sid}: camera='whip-pan' contradicts motion_median={motion:.2f} (< 4.00)")
-        elif camera in {"pan", "tilt", "push-in", "pull-out"} and motion < 0.45:
+        elif camera == "whip-pan" and motion < 6.0:
+            warnings.append(f"{sid}: camera='whip-pan' has moderate motion_median={motion:.2f} (< 6.00); verify blur")
+        elif camera in {"pan", "tilt"} and motion < 0.45:
             errors.append(f"{sid}: camera={camera!r} contradicts near-frozen motion_median={motion:.2f} (< 0.45)")
         elif camera in {"pan", "tilt", "push-in", "pull-out"} and motion < 1.5:
             warnings.append(
