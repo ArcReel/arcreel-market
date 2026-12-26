@@ -138,7 +138,7 @@ def probe_video(ffmpeg: str, video_path: Path) -> ProbeInfo:
         "-map",
         "0:v:0",
         "-map",
-        "0:a?",
+        "0:a:0?",
         "-c",
         "copy",
         "-f",
@@ -861,6 +861,8 @@ def analyze_audio(ffmpeg: str, probe: ProbeInfo) -> tuple[list[tuple[float, floa
         "-v",
         "info",
         *local_file_input(probe.path),
+        "-map",
+        "0:a:0",
         "-vn",
         "-af",
         "silencedetect=n=-35dB:d=0.3,ebur128=framelog=quiet",
@@ -1610,9 +1612,9 @@ def cmd_frame(args: argparse.Namespace) -> int:
 
 
 def _strict_int(raw: Any, name: str) -> int:
-    if isinstance(raw, bool) or raw is None:
-        raise ValueError(f"{name} must be an integer")
-    return int(raw)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(f"{name} must be an integer, got {raw!r}")
+    return raw
 
 
 def _strict_float(raw: Any, name: str) -> float:
@@ -1642,7 +1644,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
         try:
             total_frames = _strict_int(video_info.get("frame_count", 0), "video.frame_count")
             total_duration = _strict_float(video_info.get("duration", 0.0), "video.duration")
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, OverflowError) as exc:
             errors.append(f"video: invalid metadata ({exc})")
             total_frames = 0
             total_duration = 0.0
@@ -1661,7 +1663,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
             et = _strict_float(shot.get("end"), "end")
             dur = _strict_float(shot.get("duration"), "duration")
             motion = _strict_float(shot.get("motion_median", 0.0), "motion_median")
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, OverflowError) as exc:
             errors.append(f"{sid}: invalid numeric field in shot record ({exc})")
             continue
 
