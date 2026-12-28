@@ -1,5 +1,60 @@
 {
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "name": "arcreel-market",
-  "entries": []
+  "entries": [
+    {
+      "type": "skill",
+      "slug": "combat-choreography",
+      "path": "skills/combat-choreography",
+      "name": "combat-choreography",
+      "description": "面向打斗、武打、追逐、群战与玄幻法术对决的分镜编排与动作提示词技能。覆盖打斗构思、物理发力链、镜内节奏、三级打击反馈、运镜调度与按画风分档的特效写法，直接对接 ArcReel 的脚本与分镜流程。创作或修订含战斗动作段落的分集脚本、分镜图或视频提示词时触发；常规文戏或已出片审片不触发。",
+      "author": "ArcReel",
+      "version": "1.0.0",
+      "user_invocable": true,
+      "icon_name": "zap",
+      "title": "打戏分镜编排",
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "22ad4a821d2011573153a45703decf280534857b74f88fce33fd4daace1688ad"
+        },
+        {
+          "path": "references/camera-impact-and-vfx.md",
+          "sha256": "64895af3443686bbfaa0644423594d3413ae4df29d0d7cc73f925198f4e7f37e"
+        },
+        {
+          "path": "references/choreography-and-rhythm.md",
+          "sha256": "dac15288340ae6e340ff9f977f56075677d173541a9b77590bfb4702e53906c6"
+        }
+      ],
+      "has_scripts": false
+    },
+    {
+      "type": "skill",
+      "slug": "video-shot-breakdown",
+      "path": "skills/video-shot-breakdown",
+      "name": "video-shot-breakdown",
+      "description": "用本地脚本测量参考视频的镜头切点、转场、每镜时长、运动强度与音轨对白分布，生成带编号的联系表，并输出结构化拉片报告或去 IP 的分集节奏骨架。用户提供本地参考视频要求拉片、拆镜、扒节奏或提取分镜结构时触发；审看项目内已生成的单条短片仍用内置 inspect_media。",
+      "author": "ArcReel",
+      "version": "1.0.0",
+      "user_invocable": true,
+      "icon_name": "film",
+      "title": "参考视频拉片拆镜",
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "6806db95292fb8c5cfa54a4af3977c94391828fc6c2b3bbec2eeb6707b940c74"
+        },
+        {
+          "path": "references/taxonomy-and-templates.md",
+          "sha256": "7a0b1de6836bf45730e5c85df49bc0c089fe70ca58b3ebe0ad63f1f560bdb06b"
+        },
+        {
+          "path": "scripts/shot_breakdown.py",
+          "sha256": "aee46af38a5f472aa55ba2be4af1f833cb768ef7a62b3b995c8cc4d415e6f0cd"
+        }
+      ],
+      "has_scripts": true
+    }
+  ]
 }
